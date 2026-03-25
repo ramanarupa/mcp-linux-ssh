@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "vps": {
+      "command": "node",
+      "args": ["/home/rgayfiev/at/OpenWRT/mcp-linux-ssh/build/index.js"],
+      "env": {
+        "LINUX_SSH_HOST": "your.vps.ip",
+        "LINUX_SSH_PORT": "22",
+        "LINUX_SSH_USERNAME": "root",
+        "LINUX_SSH_PRIVATE_KEY_FILE": "~/.ssh/id_rsa"
+      }
+    }
+  }
+}
