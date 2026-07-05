@@ -8,7 +8,7 @@ MCP (Model Context Protocol) server for managing Linux servers via SSH. Designed
 
 - **System management** — info, processes, disk usage, reboot
 - **File operations** — read, write, append, delete, search, backup
-- **Package management** — auto-detects apt/dnf/yum/apk/pacman
+- **Package management** — apt/dpkg (Ubuntu) only
 - **Service control** — systemctl (list, start/stop/restart, enable/disable, logs)
 - **Network diagnostics** — interfaces, routes, firewall rules, connections, DNS
 - **WireGuard** — create interfaces, add/remove peers, generate keys (wg-quick style)
@@ -36,8 +36,19 @@ Set environment variables:
 | `LINUX_SSH_PASSWORD` | — | Password auth |
 | `LINUX_SSH_PRIVATE_KEY_FILE` | — | Path to SSH private key file |
 | `LINUX_SSH_PRIVATE_KEY` | — | SSH private key content |
+| `LINUX_SSH_PASSPHRASE` | — | Passphrase for an encrypted private key |
+| `LINUX_SSH_HOST_KEY_FINGERPRINT` | — | Pinned SHA256 host-key fingerprint (**required** unless `LINUX_SSH_INSECURE` is set) |
+| `LINUX_SSH_INSECURE` | — | Set to `1` to connect without host-key verification (MITM risk — not recommended) |
 
 Either `LINUX_SSH_PASSWORD` or `LINUX_SSH_PRIVATE_KEY_FILE` / `LINUX_SSH_PRIVATE_KEY` is required.
+
+**Host-key verification is fail-closed.** The server refuses to start unless you pin the
+remote host-key fingerprint via `LINUX_SSH_HOST_KEY_FINGERPRINT`, or explicitly opt out with
+`LINUX_SSH_INSECURE=1`. Get the fingerprint with:
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}' | sed 's/^SHA256://'
+```
 
 ## Usage with Claude Code
 

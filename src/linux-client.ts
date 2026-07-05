@@ -1,5 +1,5 @@
 import { Client, ClientChannel } from "ssh2";
-import { shellQuote, uniqueHeredocDelimiter } from "./utils.js";
+import { shellQuote, uniqueHeredocDelimiter, matchHostFingerprint } from "./utils.js";
 
 const DEFAULT_COMMAND_TIMEOUT = 30_000; // 30 seconds
 
@@ -9,6 +9,7 @@ export interface LinuxSSHConfig {
   username: string;
   password?: string;
   privateKey?: string;
+  passphrase?: string;
   hostKeyFingerprint?: string;
 }
 
@@ -65,22 +66,16 @@ export class LinuxClient {
           username: this.config.username,
           password: this.config.password,
           privateKey: this.config.privateKey,
+          passphrase: this.config.passphrase,
           keepaliveInterval: 15_000,
           keepaliveCountMax: 3,
           readyTimeout: 10_000,
           ...(this.config.hostKeyFingerprint
             ? {
                 hostHash: "sha256",
-                hostVerifier: (fingerprint: string) => {
-                  // ssh2 passes hex-encoded hash; normalize both sides to unpadded base64
-                  const computed = Buffer.from(fingerprint, "hex")
-                    .toString("base64")
-                    .replace(/=+$/, "");
-                  const expected = (this.config.hostKeyFingerprint || "")
-                    .replace(/^SHA256:/, "")
-                    .replace(/=+$/, "");
-                  return computed === expected;
-                },
+                // ssh2 passes a hex-encoded SHA256 digest here
+                hostVerifier: (fingerprint: string) =>
+                  matchHostFingerprint(fingerprint, this.config.hostKeyFingerprint || ""),
               }
             : {}),
         });
@@ -136,7 +131,18 @@ export class LinuxClient {
         let stdout = "";
         let stderr = "";
 
+        // A channel-level 'error' is an unhandled EventEmitter error otherwise —
+        // it would crash the whole (long-running) server process. Settle by rejecting.
+        const onStreamError = (streamErr: Error) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(streamErr);
+          }
+        };
+
         stream
+          .on("error", onStreamError)
           .on("close", (code: number) => {
             if (!settled) {
               settled = true;
@@ -152,8 +158,10 @@ export class LinuxClient {
           })
           .on("data", (data: Buffer) => {
             stdout += data.toString();
-          })
-          .stderr.on("data", (data: Buffer) => {
+          });
+        stream.stderr
+          .on("error", onStreamError)
+          .on("data", (data: Buffer) => {
             stderr += data.toString();
           });
       });

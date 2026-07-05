@@ -229,12 +229,15 @@ export const fileTools: Tool[] = [
 
         const output = await client.executeCommand(command);
 
+        // The find/-exec branch always exits 0, so normalize the empty result here
+        // to match the grep -r branch (which signals "no match" via exit code 1).
         return {
           success: true,
           matches: output,
+          ...(output.trim() === "" ? { message: "No matches found" } : {}),
         };
       } catch (error) {
-        // grep returns non-zero exit code when no matches found
+        // grep returns exit code 1 when no matches found (exit code 2 = real error)
         const errorMsg = error instanceof Error ? error.message : String(error);
         if (/\bcode 1\b/.test(errorMsg)) {
           return {

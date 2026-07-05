@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { shellQuote, validateName, validateMode, uniqueHeredocDelimiter, validateAbsolutePath, validateInt } from "../utils.js";
+import { shellQuote, validateName, validateMode, uniqueHeredocDelimiter, validateAbsolutePath, validateInt, validatePackageName, validateSingleLine, matchHostFingerprint } from "../utils.js";
+import { createHash } from "crypto";
 
 describe("shellQuote", () => {
   it("wraps simple strings in single quotes", () => {
@@ -66,6 +67,11 @@ describe("validateName", () => {
 
   it("rejects empty string", () => {
     expect(() => validateName("", "test")).toThrow("Invalid test");
+  });
+
+  it("rejects a leading dash (option injection)", () => {
+    expect(() => validateName("--help", "iface")).toThrow("Invalid iface");
+    expect(() => validateName("-rf", "iface")).toThrow("Invalid iface");
   });
 
   it("accepts names with @ for systemd template units", () => {
@@ -138,5 +144,64 @@ describe("uniqueHeredocDelimiter", () => {
 
   it("does not collide with substring", () => {
     expect(uniqueHeredocDelimiter("someEOFMCPtext")).toBe("EOFMCP");
+  });
+});
+
+describe("validatePackageName", () => {
+  it("accepts normal package names", () => {
+    expect(() => validatePackageName("nginx")).not.toThrow();
+    expect(() => validatePackageName("wireguard-tools")).not.toThrow();
+    expect(() => validatePackageName("g++")).not.toThrow();
+    expect(() => validatePackageName("libstdc++6")).not.toThrow();
+  });
+
+  it("rejects a leading dash (apt option injection)", () => {
+    expect(() => validatePackageName("-oDPkg::Pre-Invoke::=touch /tmp/x")).toThrow("Invalid package name");
+    expect(() => validatePackageName("--reinstall")).toThrow("Invalid package name");
+  });
+
+  it("rejects shell metacharacters and spaces", () => {
+    expect(() => validatePackageName("foo; rm -rf /")).toThrow("Invalid package name");
+    expect(() => validatePackageName("foo bar")).toThrow("Invalid package name");
+    expect(() => validatePackageName("")).toThrow("Invalid package name");
+  });
+});
+
+describe("validateSingleLine", () => {
+  it("accepts single-line values", () => {
+    expect(() => validateSingleLine("ssh-ed25519 AAAA... user@host", "key")).not.toThrow();
+  });
+
+  it("rejects newlines and carriage returns", () => {
+    expect(() => validateSingleLine("a\nb", "command")).toThrow("must not contain newlines");
+    expect(() => validateSingleLine("a\r\nb", "command")).toThrow("must not contain newlines");
+  });
+});
+
+describe("matchHostFingerprint", () => {
+  // ssh2 passes a hex-encoded SHA256 digest; expected is ssh-keygen's base64 form
+  const keyBytes = Buffer.from("some fake host key bytes");
+  const hexDigest = createHash("sha256").update(keyBytes).digest("hex");
+  const base64Fp = createHash("sha256").update(keyBytes).digest("base64").replace(/=+$/, "");
+
+  it("matches a correct fingerprint", () => {
+    expect(matchHostFingerprint(hexDigest, base64Fp)).toBe(true);
+  });
+
+  it("matches with a SHA256: prefix", () => {
+    expect(matchHostFingerprint(hexDigest, `SHA256:${base64Fp}`)).toBe(true);
+  });
+
+  it("matches regardless of base64 padding", () => {
+    expect(matchHostFingerprint(hexDigest, base64Fp + "=")).toBe(true);
+  });
+
+  it("rejects a wrong fingerprint", () => {
+    expect(matchHostFingerprint(hexDigest, "AAAAwrongfingerprint")).toBe(false);
+  });
+
+  it("rejects an empty expected value (misconfiguration never matches)", () => {
+    expect(matchHostFingerprint(hexDigest, "")).toBe(false);
+    expect(matchHostFingerprint(hexDigest, "SHA256:")).toBe(false);
   });
 });

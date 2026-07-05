@@ -95,6 +95,17 @@ describe("File tools", () => {
     expect(grepCall!.args[0]).toContain("'test$pattern'");
   });
 
+  it("file_search_content reports 'No matches found' for the find branch on empty output", async () => {
+    const tool = findTool(fileTools, "linux_file_search_content");
+    const result = await tool.handler(client, { directory: "/etc", pattern: "nope", file_pattern: "*.conf" });
+
+    // find/-exec exits 0 with no output; result must still carry the no-match message
+    const findCall = client.calls.find((c) => c.method === "executeCommand" && c.args[0].startsWith("find "));
+    expect(findCall).toBeDefined();
+    expect(result.matches).toBe("");
+    expect(result.message).toBe("No matches found");
+  });
+
   it("file_backup uses shellQuote on both args", async () => {
     const tool = findTool(fileTools, "linux_file_backup");
     await tool.handler(client, { path: "/etc/config", backup_path: "/tmp/backup" });
@@ -317,6 +328,13 @@ describe("Cron tools", () => {
     );
     expect(cronCall).toBeDefined();
     expect(cronCall!.args[0]).toContain("EOFMCP");
+  });
+
+  it("cron_add rejects a command containing a newline (crontab line injection)", async () => {
+    const tool = findTool(cronTools, "linux_cron_add");
+    await expect(
+      tool.handler(client, { schedule: "0 2 * * *", command: "/bin/x\n0 0 * * * evil" })
+    ).rejects.toThrow("must not contain newlines");
   });
 
   it("cron_add propagates non-'no crontab' errors", async () => {
@@ -613,6 +631,93 @@ describe("WireGuard tools", () => {
       (c) => c.method === "executeCommand" && c.args[0].includes("rm -f") && c.args[0].includes("wg0.conf")
     );
     expect(rmCall).toBeDefined();
+  });
+
+  it("create_interface refuses to clobber an existing config without overwrite", async () => {
+    (client as any).executeCommand = vi.fn(async (cmd: string) => {
+      client.calls.push({ method: "executeCommand", args: [cmd] });
+      if (cmd === "wg genkey") return "privatekey123\n";
+      if (cmd.includes("wg pubkey")) return "publickey456\n";
+      if (cmd.includes("[ -e")) return "EXISTS\n";
+      return "";
+    });
+
+    const tool = findTool(wireguardTools, "linux_wireguard_create_interface");
+    const result = await tool.handler(client, { interface: "wg0", addresses: ["10.0.0.1/24"] });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toContain("already exists");
+    // Must not have written the config or brought the interface up
+    expect(client.calls.find((c) => c.method === "writeFile")).toBeUndefined();
+    expect(
+      client.calls.find((c) => c.method === "executeCommand" && c.args[0].includes("wg-quick up"))
+    ).toBeUndefined();
+  });
+
+  it("create_interface with overwrite backs up the old config and restores it on failure", async () => {
+    (client as any).executeCommand = vi.fn(async (cmd: string) => {
+      client.calls.push({ method: "executeCommand", args: [cmd] });
+      if (cmd === "wg genkey") return "privatekey123\n";
+      if (cmd.includes("wg pubkey")) return "publickey456\n";
+      if (cmd.includes("[ -e")) return "EXISTS\n";
+      if (cmd.includes("wg-quick up")) throw new Error("wg-quick: invalid config");
+      return "";
+    });
+
+    const tool = findTool(wireguardTools, "linux_wireguard_create_interface");
+    await expect(
+      tool.handler(client, { interface: "wg0", addresses: ["10.0.0.1/24"], overwrite: true })
+    ).rejects.toThrow("invalid config");
+
+    // Backed up before writing
+    const cpCall = client.calls.find(
+      (c) => c.method === "executeCommand" && c.args[0].startsWith("cp ") && c.args[0].includes(".bak")
+    );
+    expect(cpCall).toBeDefined();
+    // Restored via mv (not deleted) so the pre-existing config survives
+    const mvCall = client.calls.find(
+      (c) => c.method === "executeCommand" && c.args[0].startsWith("mv ") && c.args[0].includes(".bak")
+    );
+    expect(mvCall).toBeDefined();
+    const rmConfig = client.calls.find(
+      (c) =>
+        c.method === "executeCommand" &&
+        c.args[0].includes("rm -f") &&
+        c.args[0].includes("wg0.conf") &&
+        !c.args[0].includes(".bak")
+    );
+    expect(rmConfig).toBeUndefined();
+  });
+
+  it("remove_peer keeps a comment that heads the next peer (no blank separator)", async () => {
+    const config = [
+      "[Interface]",
+      "PrivateKey = serverkey",
+      "",
+      "[Peer]",
+      "PublicKey = target_key",
+      "AllowedIPs = 10.0.0.2/32",
+      "# Peer B",
+      "[Peer]",
+      "PublicKey = peerB_key",
+      "AllowedIPs = 10.0.0.3/32",
+    ].join("\n");
+
+    (client as any).readFile = vi.fn(async () => {
+      client.calls.push({ method: "readFile", args: ["/etc/wireguard/wg0.conf"] });
+      return config;
+    });
+
+    const tool = findTool(wireguardTools, "linux_wireguard_remove_peer");
+    await tool.handler(client, { interface: "wg0", public_key: "target_key", confirm: true });
+
+    const writeCall = client.calls.find((c) => c.method === "writeFile");
+    const written = writeCall!.args[1];
+    // Target peer removed
+    expect(written).not.toContain("target_key");
+    // The comment heading the surviving peer must be preserved, along with the peer
+    expect(written).toContain("# Peer B");
+    expect(written).toContain("peerB_key");
   });
 
   it("remove_peer does not match by key substring", async () => {
@@ -943,6 +1048,26 @@ describe("User tools", () => {
     expect(chmodCall).toBeDefined();
   });
 
+  it("user_add_ssh_key dedupes with grep -qxF and appends via printf (not echo)", async () => {
+    const tool = findTool(userTools, "linux_user_add_ssh_key");
+    await tool.handler(client, { public_key: "ssh-ed25519 AAAA... user@host" });
+
+    const appendCall = client.calls.find(
+      (c) => c.method === "executeCommand" && c.args[0].includes("authorized_keys") && c.args[0].includes("printf")
+    );
+    expect(appendCall).toBeDefined();
+    expect(appendCall!.args[0]).toContain("grep -qxF");
+    // Must not use echo (mangles backslashes under dash)
+    expect(appendCall!.args[0]).not.toMatch(/\becho /);
+  });
+
+  it("user_add_ssh_key rejects a public key containing a newline", async () => {
+    const tool = findTool(userTools, "linux_user_add_ssh_key");
+    await expect(
+      tool.handler(client, { public_key: "ssh-ed25519 AAAA\nssh-ed25519 BBBB attacker" })
+    ).rejects.toThrow("must not contain newlines");
+  });
+
   it("user_remove_ssh_key without confirm returns not-confirmed", async () => {
     const tool = findTool(userTools, "linux_user_remove_ssh_key");
     const result = await tool.handler(client, { pattern: "user@host", confirm: false });
@@ -1016,6 +1141,26 @@ describe("Package tools", () => {
     );
     expect(installCall).toBeDefined();
     expect(installCall!.args[0]).toContain("'nginx'");
+    // "--" must precede the package so a name can never be parsed as an apt option
+    expect(installCall!.args[0]).toContain("-- 'nginx'");
+  });
+
+  it("package_install rejects an option-injection package name", async () => {
+    const tool = findTool(packageTools, "linux_package_install");
+    await expect(
+      tool.handler(client, { package: "-oDPkg::Pre-Invoke::=touch /tmp/x" })
+    ).rejects.toThrow("Invalid package name");
+
+    // Nothing should have run — validation happens before any apt-get call
+    expect(client.calls.filter((c) => c.method === "executeCommand")).toHaveLength(0);
+  });
+
+  it("package_remove rejects an option-injection package name", async () => {
+    const tool = findTool(packageTools, "linux_package_remove");
+    await expect(
+      tool.handler(client, { package: "--reinstall" })
+    ).rejects.toThrow("Invalid package name");
+    expect(client.calls.filter((c) => c.method === "executeCommand")).toHaveLength(0);
   });
 
   it("package_install runs apt-get update first", async () => {

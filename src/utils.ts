@@ -8,15 +8,54 @@ export function shellQuote(arg: string): string {
 
 /**
  * Validate that a value contains only safe identifier characters.
- * Allows: letters, digits, dots, hyphens, underscores.
- * Throws on anything else (spaces, slashes, semicolons, etc.).
+ * Allows: letters, digits, dots, hyphens, underscores, @.
+ * Throws on anything else (spaces, slashes, semicolons, etc.) and on a leading
+ * "-", which would otherwise be parsed as an option by the target command
+ * (e.g. useradd, wg-quick) even though shellQuote makes it a single word.
  */
 export function validateName(value: string, label: string): void {
-  if (!value || !/^[a-zA-Z0-9._@-]+$/.test(value)) {
+  if (!value || !/^[a-zA-Z0-9._@-]+$/.test(value) || value.startsWith("-")) {
     throw new Error(
-      `Invalid ${label}: ${JSON.stringify(value)}. Only letters, digits, dots, hyphens, underscores, and @ are allowed.`
+      `Invalid ${label}: ${JSON.stringify(value)}. Only letters, digits, dots, hyphens, underscores, and @ are allowed, and it may not start with "-".`
     );
   }
+}
+
+/**
+ * Validate an apt/dpkg package name. Must start with an alphanumeric character
+ * (blocks option injection via a leading "-", e.g. "-oDPkg::Pre-Invoke::=cmd")
+ * and contain only the Debian package-name character set.
+ */
+export function validatePackageName(value: string): void {
+  if (!value || !/^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(value)) {
+    throw new Error(
+      `Invalid package name: ${JSON.stringify(value)}. Must start with a letter or digit and contain only letters, digits, and ". _ + -".`
+    );
+  }
+}
+
+/**
+ * Reject values containing newlines or carriage returns. Used for fields written
+ * verbatim into config files (WireGuard, crontab) where a newline would inject
+ * additional, attacker-controlled config directives.
+ */
+export function validateSingleLine(value: string, label: string): void {
+  if (/[\r\n]/.test(value)) {
+    throw new Error(`Invalid ${label}: must not contain newlines.`);
+  }
+}
+
+/**
+ * Compare an ssh2 host-key fingerprint (a hex-encoded SHA256 digest, as passed to
+ * `hostVerifier` when `hostHash: "sha256"`) against an expected SHA256 fingerprint
+ * in ssh-keygen's base64 form (with or without a leading "SHA256:" and trailing "=").
+ * Returns false for an empty expected value so a misconfiguration never matches.
+ */
+export function matchHostFingerprint(hexDigest: string, expected: string): boolean {
+  const want = (expected || "").replace(/^SHA256:/, "").replace(/=+$/, "");
+  if (!want) return false;
+  const computed = Buffer.from(hexDigest, "hex").toString("base64").replace(/=+$/, "");
+  return computed === want;
 }
 
 /**

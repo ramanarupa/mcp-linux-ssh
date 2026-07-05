@@ -2,3 +2,7 @@ node_modules/
 build/
 .env
 *.tgz
+*.log
+CLAUDE.md
+/.claude/
+/.idea/

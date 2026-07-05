@@ -1,6 +1,6 @@
 import { LinuxClient } from "../linux-client.js";
 import { Tool } from "../types.js";
-import { shellQuote, validateName, validateAbsolutePath } from "../utils.js";
+import { shellQuote, validateName, validateAbsolutePath, validateSingleLine } from "../utils.js";
 
 export const userTools: Tool[] = [
   {
@@ -110,6 +110,9 @@ export const userTools: Tool[] = [
     handler: async (client: LinuxClient, args: Record<string, any>) => {
       const { username, public_key } = args;
 
+      // A public key is a single line; reject newlines so extra keys can't be smuggled in
+      validateSingleLine(public_key, "public key");
+
       // Determine home directory
       let homeDir: string;
       if (username) {
@@ -124,12 +127,17 @@ export const userTools: Tool[] = [
 
       const sshDir = `${homeDir}/.ssh`;
       const authKeysPath = `${sshDir}/authorized_keys`;
+      const authKeysQuoted = shellQuote(authKeysPath);
+      const keyQuoted = shellQuote(public_key);
 
       // Create .ssh directory if needed
       await client.executeCommand(`mkdir -p ${shellQuote(sshDir)} && chmod 700 ${shellQuote(sshDir)}`);
 
-      // Append key
-      await client.executeCommand(`echo ${shellQuote(public_key)} >> ${shellQuote(authKeysPath)}`);
+      // Append key with printf (echo mangles backslashes under dash), skipping if the
+      // exact line already exists so repeated calls don't duplicate the key.
+      await client.executeCommand(
+        `touch ${authKeysQuoted} && { grep -qxF ${keyQuoted} ${authKeysQuoted} || printf '%s\\n' ${keyQuoted} >> ${authKeysQuoted}; }`
+      );
 
       // Fix permissions
       await client.executeCommand(`chmod 600 ${shellQuote(authKeysPath)}`);

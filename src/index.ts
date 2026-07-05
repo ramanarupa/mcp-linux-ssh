@@ -30,9 +30,7 @@ let privateKey = process.env.LINUX_SSH_PRIVATE_KEY;
 if (!privateKey && process.env.LINUX_SSH_PRIVATE_KEY_FILE) {
   try {
     let keyPath = process.env.LINUX_SSH_PRIVATE_KEY_FILE;
-    if (keyPath.startsWith("~/") || keyPath === "~") {
-      keyPath = keyPath.replace("~", homedir());
-    }
+    keyPath = keyPath.replace(/^~(?=\/|$)/, homedir());
     const raw = readFileSync(keyPath, "utf-8");
     // Strip trailing garbage after the PEM/OpenSSH end marker (supports RSA, EC, DSA, and OpenSSH formats)
     const endMatch = raw.match(/-----END [A-Z ]+ PRIVATE KEY-----/);
@@ -44,20 +42,43 @@ if (!privateKey && process.env.LINUX_SSH_PRIVATE_KEY_FILE) {
   }
 }
 
+// Parse the SSH port, falling back to 22 on a missing or invalid value
+let port = 22;
+const rawPort = process.env.LINUX_SSH_PORT;
+if (rawPort) {
+  const parsed = Number(rawPort);
+  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+    port = parsed;
+  } else {
+    console.error(`Warning: invalid LINUX_SSH_PORT ${JSON.stringify(rawPort)} — falling back to 22`);
+  }
+}
+
 // Read configuration from environment variables
 const config = {
   host: process.env.LINUX_SSH_HOST || "127.0.0.1",
-  port: parseInt(process.env.LINUX_SSH_PORT || "22"),
+  port,
   username: process.env.LINUX_SSH_USERNAME || "root",
   password: process.env.LINUX_SSH_PASSWORD,
   privateKey,
+  passphrase: process.env.LINUX_SSH_PASSPHRASE,
   hostKeyFingerprint: process.env.LINUX_SSH_HOST_KEY_FINGERPRINT,
 };
 
+// Host-key verification is fail-closed: without a pinned fingerprint we refuse to
+// connect (MITM risk) unless the operator explicitly opts out with LINUX_SSH_INSECURE.
+const insecure = process.env.LINUX_SSH_INSECURE === "1" || process.env.LINUX_SSH_INSECURE === "true";
 if (!config.hostKeyFingerprint) {
+  if (!insecure) {
+    console.error(
+      "Error: LINUX_SSH_HOST_KEY_FINGERPRINT is not set — refusing to connect without host key verification (MITM risk).\n" +
+      "  Pin the fingerprint (recommended): ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}' | sed 's/^SHA256://'\n" +
+      "  Or set LINUX_SSH_INSECURE=1 to connect without verification (not recommended)."
+    );
+    process.exit(1);
+  }
   console.error(
-    "Warning: LINUX_SSH_HOST_KEY_FINGERPRINT is not set — host key verification is disabled, connection is vulnerable to MITM. " +
-    "Get the fingerprint with: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}' | sed 's/^SHA256://'"
+    "Warning: LINUX_SSH_INSECURE is set — connecting without host key verification (vulnerable to MITM)."
   );
 }
 

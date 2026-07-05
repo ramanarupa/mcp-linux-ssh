@@ -1,6 +1,6 @@
 import { LinuxClient } from "../linux-client.js";
 import { Tool } from "../types.js";
-import { shellQuote } from "../utils.js";
+import { shellQuote, validatePackageName } from "../utils.js";
 
 export const packageTools: Tool[] = [
   {
@@ -52,10 +52,12 @@ export const packageTools: Tool[] = [
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
       const { package: pkg } = args;
+      validatePackageName(pkg);
 
       await client.executeCommand("apt-get update", 60_000);
+      // "--" stops apt option parsing so a package name can never be read as an option
       const output = await client.executeCommand(
-        `DEBIAN_FRONTEND=noninteractive apt-get install -y ${shellQuote(pkg)}`,
+        `DEBIAN_FRONTEND=noninteractive apt-get install -y -- ${shellQuote(pkg)}`,
         120_000
       );
 
@@ -81,8 +83,11 @@ export const packageTools: Tool[] = [
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
       const { package: pkg } = args;
+      validatePackageName(pkg);
+
+      // "--" stops apt option parsing so a package name can never be read as an option
       const output = await client.executeCommand(
-        `DEBIAN_FRONTEND=noninteractive apt-get remove -y ${shellQuote(pkg)}`,
+        `DEBIAN_FRONTEND=noninteractive apt-get remove -y -- ${shellQuote(pkg)}`,
         60_000
       );
 

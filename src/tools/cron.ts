@@ -1,6 +1,6 @@
 import { LinuxClient } from "../linux-client.js";
 import { Tool } from "../types.js";
-import { uniqueHeredocDelimiter } from "../utils.js";
+import { uniqueHeredocDelimiter, validateSingleLine } from "../utils.js";
 
 export const cronTools: Tool[] = [
   {
@@ -54,6 +54,13 @@ export const cronTools: Tool[] = [
     handler: async (client: LinuxClient, args: Record<string, any>) => {
       const { schedule, command, comment } = args;
 
+      // Reject newlines so a value can't inject extra crontab lines
+      validateSingleLine(schedule, "schedule");
+      validateSingleLine(command, "command");
+      if (comment) {
+        validateSingleLine(comment, "comment");
+      }
+
       // Get current crontab — only treat "no crontab" as empty
       let currentCron = "";
       try {
@@ -71,16 +78,10 @@ export const cronTools: Tool[] = [
       const trimmedCron = currentCron.trimEnd();
       const newCron = trimmedCron ? `${trimmedCron}\n${newEntry}` : newEntry;
 
-      // Write new crontab using heredoc to prevent shell expansion
+      // Write new crontab using heredoc to prevent shell expansion.
+      // No service restart needed: cron re-reads the spool on its own after "crontab -".
       const delimiter = uniqueHeredocDelimiter(newCron);
       await client.executeCommand(`cat << '${delimiter}' | crontab -\n${newCron}\n${delimiter}`);
-
-      // Restart cron service (try both service names)
-      try {
-        await client.executeCommand("systemctl restart cron");
-      } catch {
-        // Ignore restart errors — crontab is already updated
-      }
 
       return {
         success: true,
@@ -188,16 +189,10 @@ export const cronTools: Tool[] = [
 
       const newCron = filteredLines.join("\n");
 
-      // Write new crontab using heredoc to prevent shell expansion
+      // Write new crontab using heredoc to prevent shell expansion.
+      // No service restart needed: cron re-reads the spool on its own after "crontab -".
       const delimiter = uniqueHeredocDelimiter(newCron);
       await client.executeCommand(`cat << '${delimiter}' | crontab -\n${newCron}\n${delimiter}`);
-
-      // Restart cron service
-      try {
-        await client.executeCommand("systemctl restart cron");
-      } catch {
-        // Ignore restart errors
-      }
 
       return {
         success: true,
