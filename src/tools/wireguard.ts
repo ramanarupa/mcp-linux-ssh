@@ -183,6 +183,14 @@ function cidrsOf(values: string[]): Cidr[] {
   return out;
 }
 
+/** Values of an [Interface] setting, one per entry: Address and DNS may list several on one line. */
+function settingValues(settings: Array<{ key: string; value: string }>, key: string): string[] {
+  const values = settings.filter((s) => s.key === key).map((s) => s.value);
+  return key === "address" || key === "dns"
+    ? values.flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean)
+    : values;
+}
+
 /** Peers that carry a default route (0.0.0.0/0 or ::/0). */
 function defaultRoutePeers(peers: Peer[]): Peer[] {
   return peers.filter((p) => cidrsOf(p.allowedIps).some((c) => c.prefix === 0));
@@ -284,18 +292,34 @@ async function restoreBackup(client: LinuxClient, iface: string, backup: string)
 
 /**
  * Load the config on disk into the running interface without taking it down.
+ *
  * The stripped config goes through a temporary file: with a pipe, a failing
  * `wg-quick strip` would feed syncconf an empty config and drop every peer.
+ *
+ * `wg syncconf` treats a missing PrivateKey, ListenPort or FwMark as "set to
+ * none": without ListenPort the interface would get a new random port on every
+ * call (peers behind NAT, obfuscators and firewalls lose it), and a key or mark
+ * set from PostUp would be cleared. So whichever of them the config leaves out
+ * is copied from the running interface into the temporary file (root-only,
+ * deleted afterwards; the key never leaves the server).
  */
 async function syncLive(client: LinuxClient, iface: string): Promise<void> {
   const q = shellQuote(iface);
+  const has = (key: string) => `grep -qiE '^[[:space:]]*${key}[[:space:]]*=' "$t"`;
+  const header = "0,/^[[:space:]]*\\[Interface\\]/";
   await client.executeCommand(
     [
       "umask 077",
       "t=$(mktemp) || exit 1",
-      `if wg-quick strip ${q} > "$t"; then wg syncconf ${q} "$t"; rc=$?; else rc=1; fi`,
-      'rm -f -- "$t"',
-      "exit $rc",
+      't2=$(mktemp) || { rm -f -- "$t"; exit 1; }',
+      `trap 'rm -f -- "$t" "$t2"' EXIT`,
+      `wg-quick strip ${q} > "$t" || exit 1`,
+      'add=""',
+      `if ! ${has("PrivateKey")}; then v=$(wg show ${q} private-key) || exit 1; [ "$v" = "(none)" ] || add="\${add}PrivateKey = $v\\n"; fi`,
+      `if ! ${has("ListenPort")}; then v=$(wg show ${q} listen-port) || exit 1; [ "$v" = 0 ] || add="\${add}ListenPort = $v\\n"; fi`,
+      `if ! ${has("FwMark")}; then v=$(wg show ${q} fwmark) || exit 1; [ "$v" = off ] || add="\${add}FwMark = $v\\n"; fi`,
+      `if [ -n "$add" ]; then { sed -n '${header}p' "$t"; printf '%b' "$add"; sed '${header}d' "$t"; } > "$t2" && mv -f -- "$t2" "$t" || exit 1; fi`,
+      `wg syncconf ${q} "$t"`,
     ].join("\n"),
     SUDO
   );
@@ -368,6 +392,12 @@ async function readKeyFile(client: LinuxClient, path: unknown, label: string): P
 // covers; 0.0.0.0/0 goes through fwmark rules; Table = N: into table N;
 // Table = off: none) and drops them with the interface. `wg syncconf` touches
 // no routes, so peers added or removed live need the same done by hand.
+//
+// wg-quick adds the routes longest prefix first, so at start the only route
+// that can cover a prefix is the interface's own subnet route from Address
+// (proto kernel) — another peer's shorter prefix is added later. A live add
+// must count only that one: skipping a /25 because another peer's /24 covers
+// it would send its traffic past the tunnel once that peer is removed.
 // ---------------------------------------------------------------------------
 
 type RouteMode = { kind: "off" } | { kind: "auto" } | { kind: "table"; table: string };
@@ -408,16 +438,18 @@ async function addPeerRoutes(client: LinuxClient, iface: string, table: string |
   for (const p of [...prefixes].sort((a, b) => b.prefix - a.prefix)) {
     const fam = `-${p.family}`;
     const cidr = shellQuote(p.canonical);
-    let script: string;
-    if (mode.kind === "auto") {
-      if (p.prefix === 0) {
-        warnings.push(`${p.canonical}: wg-quick sets up a default route (fwmark rules) only when it starts ${unitName(iface)}`);
-        continue;
-      }
-      script = `if [ -n "$(ip ${fam} route show dev ${dev} match ${cidr} 2>/dev/null)" ]; then echo covered; else ip ${fam} route add ${cidr} dev ${dev} && echo added; fi`;
-    } else {
-      script = `ip ${fam} route add ${cidr} dev ${dev} table ${shellQuote(mode.table)} && echo added`;
+    if (mode.kind === "auto" && p.prefix === 0) {
+      warnings.push(`${p.canonical}: wg-quick sets up a default route (fwmark rules) only when it starts ${unitName(iface)}`);
+      continue;
     }
+    const tbl = mode.kind === "table" ? shellQuote(mode.table) : "main";
+    const checks: string[] = [];
+    if (mode.kind === "auto") {
+      // covered by the interface's own subnet route only (see above)
+      checks.push(`[ -n "$(ip ${fam} route show dev ${dev} match ${cidr} proto kernel 2>/dev/null)" ]; then echo covered`);
+    }
+    checks.push(`[ -n "$(ip ${fam} route show table ${tbl} exact ${cidr} dev ${dev} 2>/dev/null)" ]; then echo exists`);
+    const script = `if ${checks.join("; elif ")}; else ip ${fam} route add ${cidr} dev ${dev} table ${tbl} && echo added; fi`;
     const r = await client.executeCommandRaw(script, SUDO);
     if (r.code !== 0) {
       warnings.push(`route for ${p.canonical} not added: ${(r.stderr || r.stdout).trim()}`);
@@ -537,13 +569,15 @@ export const wireguardTools: Tool[] = [
   {
     name: "linux_wireguard_create_interface",
     description:
-      "Create a WireGuard interface: write /etc/wireguard/<interface>.conf (mode 600) and start it through systemd (wg-quick@<interface>), " +
-      "so `systemctl restart` works later. Add peers with linux_wireguard_add_peer. To change MTU, ListenPort, Table, Address or " +
-      "PostUp/PostDown of an EXISTING interface use linux_wireguard_update_interface — it keeps everything else. " +
+      "Create a WireGuard interface: write /etc/wireguard/<interface>.conf (mode 600), start it through systemd (wg-quick@<interface>, " +
+      "so `systemctl restart` works later) and enable it at boot. Add peers with linux_wireguard_add_peer. To change MTU, ListenPort, " +
+      "Table, Address or PostUp/PostDown of an EXISTING interface use linux_wireguard_update_interface — it keeps everything else. " +
       "overwrite rebuilds an existing config from these arguments: it keeps the current private key (so the public key the peers know " +
       "stays the same) unless a key is given, keeps every [Peer] block unless keep_peers is false, and refuses while a current [Interface] " +
-      "setting (e.g. Table = off, PostUp) is not given again, unless discard_settings is true. The old config is backed up; a running " +
-      "interface is stopped with its OLD config (so its PostDown runs), and if the new one fails to start the old one is restored and started again.",
+      "setting line (e.g. Table = off, each of several PostUp lines) is not given again, unless discard_settings is true. It also keeps " +
+      "the interface's state: started only if it was running, enabled at boot only if it was enabled (start / enable override). The old " +
+      "config is backed up; a running interface is stopped with its OLD config (so its PostDown runs), and if the new one fails to start " +
+      "the old one is restored and started again.",
     inputSchema: {
       type: "object",
       properties: {
@@ -577,16 +611,22 @@ export const wireguardTools: Tool[] = [
           description: "wg-quick Table: 'off' (no routes from AllowedIPs — required before a peer gets 0.0.0.0/0 on a server reached over SSH), 'auto', 'main', or a table number/name",
         },
         post_up: {
-          type: "string",
-          description: "PostUp command (optional). Keep it idempotent: 'ip rule del … 2>/dev/null || true; ip rule add …'",
+          type: "array",
+          items: { type: "string" },
+          description: "PostUp commands, one line each (a single string is accepted too). Keep them idempotent: 'ip rule del … 2>/dev/null || true; ip rule add …'",
         },
         post_down: {
-          type: "string",
-          description: "PostDown command (optional)",
+          type: "array",
+          items: { type: "string" },
+          description: "PostDown commands, one line each (a single string is accepted too)",
+        },
+        start: {
+          type: "boolean",
+          description: "Start the interface (default: true for a new one; with overwrite, only if it was running)",
         },
         enable: {
           type: "boolean",
-          description: "Enable on boot via systemctl (default: true)",
+          description: "Enabled at boot (default: true for a new one; with overwrite, as it was). false disables an enabled unit.",
         },
         overwrite: {
           type: "boolean",
@@ -598,7 +638,7 @@ export const wireguardTools: Tool[] = [
         },
         discard_settings: {
           type: "boolean",
-          description: "With overwrite: drop current [Interface] settings that are not given again (default: false — refuse and list them)",
+          description: "With overwrite: drop current [Interface] setting lines that are not given again (default: false — refuse and list them)",
         },
         allow_default_route: {
           type: "boolean",
@@ -608,8 +648,7 @@ export const wireguardTools: Tool[] = [
       required: ["interface", "addresses"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
-      const { interface: iface, addresses, post_up, post_down } = args;
-      const enable = args.enable !== false;
+      const { interface: iface, addresses } = args;
       const overwrite = args.overwrite === true;
       const keepPeers = args.keep_peers !== false;
 
@@ -621,8 +660,8 @@ export const wireguardTools: Tool[] = [
       const listenPort = args.listen_port === undefined ? undefined : validateInt(args.listen_port, "listen_port", 1, 65535);
       const mtu = args.mtu === undefined ? undefined : validateInt(args.mtu, "mtu", 576, 9000);
       const table = args.table === undefined ? undefined : validateWgTable(args.table);
-      if (post_up) validateSingleLine(String(post_up), "post_up");
-      if (post_down) validateSingleLine(String(post_down), "post_down");
+      const postUp = args.post_up === undefined ? [] : stringList(args.post_up, "post_up");
+      const postDown = args.post_down === undefined ? [] : stringList(args.post_down, "post_down");
       if (args.private_key && args.private_key_file) {
         throw new Error("Give either private_key or private_key_file, not both.");
       }
@@ -651,21 +690,32 @@ export const wireguardTools: Tool[] = [
       if (listenPort !== undefined) ifaceLines.push(`ListenPort = ${listenPort}`);
       if (mtu !== undefined) ifaceLines.push(`MTU = ${mtu}`);
       if (table !== undefined) ifaceLines.push(`Table = ${table}`);
-      if (post_up) ifaceLines.push(`PostUp = ${post_up}`);
-      if (post_down) ifaceLines.push(`PostDown = ${post_down}`);
+      for (const cmd of postUp) ifaceLines.push(`PostUp = ${cmd}`);
+      for (const cmd of postDown) ifaceLines.push(`PostDown = ${cmd}`);
 
       let peerBlocks: string[] = [];
       if (old) {
-        // Current settings the new config would silently drop
-        const given = new Set(["privatekey", ...ifaceLines.map((l) => settingOf(l)!.key)]);
-        const lost = old.ifaceSettings.filter((s) => !given.has(s.key));
+        // Current setting lines the new config would silently drop: a key given with fewer lines
+        // than it has now (two PostUp lines, one given) loses the lines not given again
+        const newSettings = ifaceLines.map((l) => settingOf(l)!);
+        const lost: string[] = [];
+        for (const key of new Set(old.ifaceSettings.map((s) => s.key))) {
+          if (key === "privatekey") continue;
+          const before = settingValues(old.ifaceSettings, key);
+          const after = settingValues(newSettings, key);
+          if (after.length >= before.length) continue;
+          const missing = before.filter((v) => !after.includes(v));
+          const name = SETTING_NAMES[key] ?? old.ifaceSettings.find((s) => s.key === key)!.name;
+          for (const v of missing.length > 0 ? missing : before.slice(after.length)) lost.push(`${name} = ${v}`);
+        }
         if (lost.length > 0 && args.discard_settings !== true) {
           return {
             success: false,
             message:
               `Rebuilding ${path} would drop these current [Interface] settings: ` +
-              `${lost.map((s) => maskSecrets(`${s.name} = ${s.value}`)).join("; ")}. ` +
-              `Give them again, change single settings with linux_wireguard_update_interface, or pass discard_settings: true.`,
+              `${lost.map((l) => maskSecrets(l)).join("; ")}. ` +
+              `Give them again (post_up / post_down take every line), change single settings with linux_wireguard_update_interface, ` +
+              `or pass discard_settings: true.`,
           };
         }
         if (keepPeers) {
@@ -712,6 +762,11 @@ export const wireguardTools: Tool[] = [
 
       const configContent = [["[Interface]", `PrivateKey = ${privateKey}`, ...ifaceLines].join("\n"), ...peerBlocks].join("\n\n") + "\n";
 
+      // A rebuilt interface keeps its state unless told otherwise
+      const wasEnabled = exists ? (await client.executeCommandRaw(`systemctl is-enabled --quiet ${shellQuote(unit)}`)).code === 0 : false;
+      const start = args.start === undefined ? (exists ? wasUp : true) : args.start === true;
+      const enable = args.enable === undefined ? (exists ? wasEnabled : true) : args.enable === true;
+
       const backupPath = exists ? await backupConfig(client, iface) : null;
 
       // Stop a running interface while its OLD config is still on disk, so wg-quick runs the old PostDown
@@ -722,35 +777,37 @@ export const wireguardTools: Tool[] = [
 
       await client.writeFile(path, configContent, { sudo: true, mode: "600" });
 
-      try {
-        await startUnit(client, iface, "start");
-      } catch (startError) {
-        const log = await unitLog(client, iface);
-        let outcome: string;
-        if (backupPath) {
-          await restoreBackup(client, iface, backupPath);
-          if (wasUp) {
-            try {
-              await startUnit(client, iface, "start");
-              outcome = "the previous config was restored and the interface started with it again";
-            } catch {
-              outcome = `the previous config was restored on disk, but starting it failed too — the interface is DOWN (see journalctl -u ${unit})`;
+      if (start) {
+        try {
+          await startUnit(client, iface, "start");
+        } catch (startError) {
+          const log = await unitLog(client, iface);
+          let outcome: string;
+          if (backupPath) {
+            await restoreBackup(client, iface, backupPath);
+            if (wasUp) {
+              try {
+                await startUnit(client, iface, "start");
+                outcome = "the previous config was restored and the interface started with it again";
+              } catch {
+                outcome = `the previous config was restored on disk, but starting it failed too — the interface is DOWN (see journalctl -u ${unit})`;
+              }
+            } else {
+              outcome = "the previous config was restored";
             }
           } else {
-            outcome = "the previous config was restored";
+            await client.executeCommand(`rm -f -- ${shellQuote(path)}`, SUDO);
+            outcome = "the new config was removed";
           }
-        } else {
-          await client.executeCommand(`rm -f -- ${shellQuote(path)}`, SUDO);
-          outcome = "the new config was removed";
+          throw new Error(`Starting ${unit} failed: ${errorText(startError)}${log ? `\n${unit} log:\n${log}` : ""}\n(${outcome})`);
         }
-        throw new Error(`Starting ${unit} failed: ${errorText(startError)}${log ? `\n${unit} log:\n${log}` : ""}\n(${outcome})`);
       }
 
-      // Enabling at boot: the interface already works, so a failure here is reported, not rolled back
+      // Boot-time state: the interface is already in place, so a failure here is reported, not rolled back
       let enableError: string | undefined;
-      if (enable) {
+      if (enable !== wasEnabled) {
         try {
-          await client.executeCommand(`systemctl enable ${shellQuote(unit)}`, SUDO);
+          await client.executeCommand(`systemctl ${enable ? "enable" : "disable"} ${shellQuote(unit)}`, SUDO);
         } catch (error) {
           enableError = errorText(error);
         }
@@ -758,7 +815,9 @@ export const wireguardTools: Tool[] = [
 
       return {
         success: true,
-        message: `WireGuard interface ${iface} ${exists ? "rebuilt" : "created"} and started via ${unit}`,
+        message:
+          `WireGuard interface ${iface} ${exists ? "rebuilt" : "created"}` +
+          (start ? ` and started via ${unit}` : `, not started (it was not running) — start it with linux_service_control start ${unit}`),
         config_path: path,
         public_key: publicKey,
         private_key: keySource,
@@ -766,7 +825,8 @@ export const wireguardTools: Tool[] = [
         ...(keyChanged
           ? { warning: "The private key changed, so the public key changed too: every peer must be given the new public key." }
           : {}),
-        enabled: enable && !enableError,
+        started: start,
+        enabled: enableError ? wasEnabled : enable,
         ...(enableError ? { enable_error: enableError } : {}),
         ...(backupPath ? { backup_path: backupPath } : {}),
       };
@@ -957,9 +1017,9 @@ export const wireguardTools: Tool[] = [
     name: "linux_wireguard_add_peer",
     description:
       "Add a peer to a WireGuard interface: append a [Peer] block to its config (backup kept) and load it into the running interface " +
-      "with wg syncconf — no restart, other peers keep their sessions — plus the routes wg-quick would add for its AllowedIPs (none " +
-      "with Table = off; into the given table with Table = N; into main with Table = auto, unless a route on the interface already " +
-      "covers the prefix). If the interface is down, only the config is changed. Refuses a public key already in the config, an " +
+      "with wg syncconf — no restart, other peers keep their sessions, the listen port and fwmark stay — plus the routes wg-quick " +
+      "would add for its AllowedIPs (none with Table = off; into the given table with Table = N; into main with Table = auto, unless " +
+      "the interface's own subnet from Address covers the prefix). If the interface is down, only the config is changed. Refuses a public key already in the config, an " +
       "AllowedIPs prefix another peer already has (WireGuard would silently move it), and 0.0.0.0/0 or ::/0 unless the interface has " +
       "Table = off (or a dedicated table): otherwise wg-quick routes the server's own traffic into the tunnel and cuts off SSH.",
     inputSchema: {

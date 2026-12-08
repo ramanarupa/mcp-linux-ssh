@@ -489,6 +489,8 @@ interface WgState {
   up: boolean;
   /** wg-quick@ unit active. */
   active: boolean;
+  /** wg-quick@ unit enabled at boot (default: same as active). */
+  enabled?: boolean;
 }
 
 /** Simulates the server side of the WireGuard tools; `extra` handles a command first when it returns non-undefined. */
@@ -503,6 +505,7 @@ function wgClient(state: WgState, extra?: (cmd: string, opts: ExecOptions) => Re
     if (cmd.startsWith("if [ -e '/etc/wireguard/")) return state.config === null ? "no\n" : "yes\n";
     if (cmd.startsWith("ip link show dev")) return state.up ? "5: wg0: <POINTOPOINT,NOARP,UP>" : { code: 1, stderr: 'Device "wg0" does not exist.' };
     if (cmd.startsWith("systemctl is-active")) return state.active ? "" : { code: 3 };
+    if (cmd.startsWith("systemctl is-enabled")) return (state.enabled ?? state.active) ? "" : { code: 1 };
     if (cmd === "wg genkey") return `${key("g")}\n`;
     if (cmd === "wg pubkey") return `${key("P")}\n`;
     return "";
@@ -703,6 +706,20 @@ describe("WireGuard tools — applying changes", () => {
     expect(sync.cmd).toContain(`wg-quick strip 'wg0' > "$t"`);
     expect(sync.cmd).not.toContain("| wg syncconf");
     expect(sync.opts).toEqual({ sudo: true });
+  });
+
+  it("syncconf keeps the running ListenPort, FwMark and key when the config leaves them out", async () => {
+    const client = wgClient({ config: `[Interface]\nPrivateKey = ${key("p")}\nTable = off\n`, up: true, active: true });
+    await findTool(wireguardTools, "linux_wireguard_add_peer").handler(client, {
+      interface: "wg0",
+      public_key: key("B"),
+      allowed_ips: ["10.0.0.2/32"],
+    });
+    const sync = findExec(client, (c) => c.includes("wg syncconf"))!.cmd!;
+    for (const field of ["private-key", "listen-port", "fwmark"]) expect(sync).toContain(`wg show 'wg0' ${field}`);
+    expect(sync).toContain(`grep -qiE '^[[:space:]]*ListenPort[[:space:]]*=' "$t"`);
+    expect(sync).toContain(`trap 'rm -f -- "$t" "$t2"' EXIT`);
+    expect(sync.trim().endsWith(`wg syncconf 'wg0' "$t"`)).toBe(true);
   });
 
   it("add_peer on a down interface only changes the config", async () => {
@@ -1023,6 +1040,58 @@ describe("WireGuard tools — create_interface overwrite keeps what the tunnel d
     expect(lastWrite(fresh)).not.toContain("[Peer]");
   });
 
+  it("refuses when fewer PostUp lines are given than the config has, and takes them as an array", async () => {
+    const two = current.replace(
+      "PostUp = ip rule add from 10.0.14.0/24 table 214 priority 1000",
+      "PostUp = ip rule add from 10.0.14.0/24 table 214 priority 1000\nPostUp = ip rule add from 10.0.15.0/24 table 215 priority 1001"
+    );
+    const client = wgClient({ config: two, up: true, active: true });
+    const refused = await tool.handler(client, { ...same });
+    expect(refused.success).toBe(false);
+    expect(refused.message).toContain("PostUp = ip rule add from 10.0.15.0/24 table 215 priority 1001");
+    expect(refused.message).not.toContain("priority 1000;");
+    expect(writes(client)).toHaveLength(0);
+
+    const ok = await tool.handler(client, {
+      ...same,
+      post_up: ["ip rule add from 10.0.14.0/24 table 214 priority 1000", "ip rule add from 10.0.15.0/24 table 215 priority 1001"],
+    });
+    expect(ok.success).toBe(true);
+    expect(lastWrite(client)).toContain(
+      "PostUp = ip rule add from 10.0.14.0/24 table 214 priority 1000\nPostUp = ip rule add from 10.0.15.0/24 table 215 priority 1001\n"
+    );
+  });
+
+  it("counts addresses, not lines: one 'Address = a, b' line equals two Address lines", async () => {
+    const client = wgClient({ config: current.replace("Address = 10.0.6.2/32", "Address = 10.0.6.2/32, fd00::2/128"), up: true, active: true });
+    const result = await tool.handler(client, { ...same, addresses: ["10.0.6.2/32", "fd00::2/128"] });
+    expect(result.success).toBe(true);
+    const fewer = await tool.handler(client, { ...same, addresses: ["10.0.6.2/32"] });
+    expect(fewer.success).toBe(false);
+    expect(fewer.message).toContain("Address = fd00::2/128");
+  });
+
+  it("keeps a stopped, disabled interface stopped and disabled", async () => {
+    const client = wgClient({ config: current, up: false, active: false, enabled: false });
+    const result = await tool.handler(client, { ...same });
+    expect(result).toMatchObject({ success: true, started: false, enabled: false });
+    expect(result.message).toContain("not started");
+    expect(cmds(client).some((c) => /systemctl (start|enable|disable|stop) /.test(c))).toBe(false);
+  });
+
+  it("keeps a running, enabled interface running without re-enabling it; start/enable override", async () => {
+    const running = wgClient({ config: current, up: true, active: true, enabled: true });
+    const r1 = await tool.handler(running, { ...same });
+    expect(r1).toMatchObject({ success: true, started: true, enabled: true });
+    expect(cmds(running)).toContain("systemctl reset-failed 'wg-quick@wg0' 2>/dev/null; systemctl start 'wg-quick@wg0'");
+    expect(cmds(running).some((c) => /systemctl (enable|disable) /.test(c))).toBe(false);
+
+    const forced = wgClient({ config: current, up: false, active: false, enabled: true });
+    const r2 = await tool.handler(forced, { ...same, start: true, enable: false });
+    expect(r2).toMatchObject({ success: true, started: true, enabled: false });
+    expect(cmds(forced)).toContain("systemctl disable 'wg-quick@wg0'");
+  });
+
   it("warns that a given new key changes the public key", async () => {
     const client = wgClient({ config: current, up: true, active: true });
     const result = await tool.handler(client, { ...same, private_key: key("n") });
@@ -1174,7 +1243,7 @@ describe("WireGuard tools — routes for live peer changes", () => {
   const auto = `[Interface]\nPrivateKey = ${key("p")}\nAddress = 10.0.14.1/24\nListenPort = 51820\n`;
   const routeCmds = (c: MockClient) => cmds(c).filter((x) => /\bip -[46] route (add|del|show)/.test(x));
 
-  it("Table auto: adds a route for a network behind the peer unless a route on the interface covers it", async () => {
+  it("Table auto: adds a route for a network behind the peer unless the interface's subnet route covers it", async () => {
     const client = wgClient({ config: auto, up: true, active: true }, (cmd) =>
       cmd.includes("route show dev") ? (cmd.includes("'192.168.50.0/24'") ? "added\n" : "covered\n") : "pass"
     );
@@ -1189,9 +1258,30 @@ describe("WireGuard tools — routes for live peer changes", () => {
     // longest prefix first, as wg-quick does
     expect(scripts[0]).toContain("match '10.0.14.9/32'");
     expect(scripts[1]).toBe(
-      `if [ -n "$(ip -4 route show dev 'wg_host' match '192.168.50.0/24' 2>/dev/null)" ]; then echo covered; else ip -4 route add '192.168.50.0/24' dev 'wg_host' && echo added; fi`
+      `if [ -n "$(ip -4 route show dev 'wg_host' match '192.168.50.0/24' proto kernel 2>/dev/null)" ]; then echo covered; ` +
+        `elif [ -n "$(ip -4 route show table main exact '192.168.50.0/24' dev 'wg_host' 2>/dev/null)" ]; then echo exists; ` +
+        `else ip -4 route add '192.168.50.0/24' dev 'wg_host' table main && echo added; fi`
     );
     expect(execs(client).filter((x) => routeCmds(client).includes(x.cmd!)).every((x) => x.opts.sudo === true)).toBe(true);
+  });
+
+  it("Table auto: another peer's shorter prefix does not count as coverage (its removal would bypass the tunnel)", async () => {
+    // Peer A has 198.51.100.0/24 with its own route; B gets 198.51.100.128/25. wg-quick, adding longest prefixes
+    // first, gives /25 its own route at start — so must a live add, or traffic to .130 leaves via eth0 once A goes.
+    const config = `${auto}\n[Peer]\nPublicKey = ${key("A")}\nAllowedIPs = 198.51.100.0/24\n`;
+    // The server side of the script: no proto-kernel route covers the /25 (A's /24 is not one), so it is added
+    const client = wgClient({ config, up: true, active: true }, (cmd) =>
+      cmd.includes("route add '198.51.100.128/25'") ? "added\n" : "pass"
+    );
+    const result = await findTool(wireguardTools, "linux_wireguard_add_peer").handler(client, {
+      interface: "wg0",
+      public_key: key("B"),
+      allowed_ips: ["198.51.100.128/25"],
+    });
+    expect(result.routes_added).toEqual(["198.51.100.128/25"]);
+    const [script] = routeCmds(client);
+    expect(script).toContain("match '198.51.100.128/25' proto kernel");
+    expect(script).not.toMatch(/match '198\.51\.100\.128\/25' 2>/);
   });
 
   it("Table = N: adds into that table; Table = off and a down interface: no routes", async () => {
@@ -1201,7 +1291,10 @@ describe("WireGuard tools — routes for live peer changes", () => {
       public_key: key("B"),
       allowed_ips: ["10.0.14.9/32"],
     });
-    expect(routeCmds(numbered)).toEqual(["ip -4 route add '10.0.14.9/32' dev 'wg0' table '214' && echo added"]);
+    expect(routeCmds(numbered)).toEqual([
+      `if [ -n "$(ip -4 route show table '214' exact '10.0.14.9/32' dev 'wg0' 2>/dev/null)" ]; then echo exists; ` +
+        `else ip -4 route add '10.0.14.9/32' dev 'wg0' table '214' && echo added; fi`,
+    ]);
 
     const off = wgClient({ config: auto + "Table = off\n", up: true, active: true });
     await findTool(wireguardTools, "linux_wireguard_add_peer").handler(off, { interface: "wg0", public_key: key("B"), allowed_ips: ["192.168.50.0/24"] });

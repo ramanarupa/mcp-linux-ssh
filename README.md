@@ -150,10 +150,12 @@ All run as root; configs are written with mode 600. Before every change the conf
 `/etc/wireguard/backup/<if>.conf.<UTC stamp>` (directory mode 700); the newest 10 copies per interface are kept.
 - `linux_wireguard_show_interfaces` (`wg show all`), `linux_wireguard_show_config` (keys masked)
 - `linux_wireguard_create_interface` — `private_key_file` (or a generated key), `addresses`, `listen_port`, `mtu`, `table`,
-  `post_up`/`post_down`; started and enabled through `systemctl` (`wg-quick@<if>`). `overwrite` rebuilds an existing config:
-  the current private key and all `[Peer]` blocks are kept by default (`keep_peers: false` drops the peers), and it refuses
-  while a current `[Interface]` setting (e.g. `Table = off`, `PostUp`) is not given again, unless `discard_settings: true`.
-  A running interface is stopped with its old config first; if the new one fails to start, the old one is restored and started again
+  `post_up`/`post_down` (arrays, one line each); started and enabled through `systemctl` (`wg-quick@<if>`). `overwrite`
+  rebuilds an existing config: the current private key and all `[Peer]` blocks are kept by default (`keep_peers: false`
+  drops the peers), and it refuses while a current `[Interface]` setting line (e.g. `Table = off`, each of several
+  `PostUp` lines) is not given again, unless `discard_settings: true`. The interface keeps its state: started only if it
+  was running, enabled at boot only if it was enabled (`start` / `enable` override). A running interface is stopped with
+  its old config first; if the new one fails to start, the old one is restored and started again
 - `linux_wireguard_update_interface` — change `mtu`, `listen_port`, `table`, `addresses`, `post_up`/`post_down` or `unset` a
   setting, keeping the key, the peers, comments and every other line. MTU and ListenPort are applied live (`ip link`,
   `wg syncconf`); anything else restarts `wg-quick@<if>`, with the old config restored and started again if that fails.
@@ -163,10 +165,13 @@ All run as root; configs are written with mode 600. Before every change the conf
   overrides); `preshared_key_file` reads the PSK on the server
 - `linux_wireguard_remove_peer` — removes the whole `[Peer]` block with its comments
 - Peer changes reach a running interface through `wg syncconf` only — the interface is never taken down; if the sync fails,
-  the previous config is restored and re-synced. Since syncconf adds no routes, the tools then add or drop the routes of
-  the peer's AllowedIPs the way wg-quick does at start: none with `Table = off`, into table N with `Table = N`, into main
-  with `Table = auto` unless a route on the interface already covers the prefix; removal deletes only exact, non-kernel
-  routes on that interface. A stopped interface just gets the new config (`applied: false`)
+  the previous config is restored and re-synced. A ListenPort, FwMark or PrivateKey the config leaves out (set by
+  PostUp, or a random port) is taken from the running interface, so syncconf does not reset them. Since syncconf adds no
+  routes, the tools then add or drop the routes of the peer's AllowedIPs the way wg-quick does at start: none with
+  `Table = off`, into table N with `Table = N`, into main with `Table = auto` unless the interface's own subnet (from
+  `Address`) covers the prefix — another peer's shorter prefix does not, since wg-quick adds longest prefixes first;
+  removal deletes only exact, non-kernel routes on that interface. A stopped interface just gets the new config
+  (`applied: false`)
 - `linux_wireguard_generate_keypair` — with `key_file` the private key stays on the server (`umask 077`, `.pub` next to it)
   and only the public key is returned; returning the private key needs `reveal_private_key: true`
 

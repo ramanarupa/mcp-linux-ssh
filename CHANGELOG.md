@@ -3,6 +3,21 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- WireGuard `add_peer` with `Table = auto` skipped the route for a prefix inside another peer's shorter prefix (a /25 under
+  another peer's /24); once that peer was removed, the traffic left past the tunnel. Only the interface's own subnet route
+  counts as coverage now, as at wg-quick's start.
+- `wg syncconf` (used by `add_peer`, `remove_peer`, `update_interface`) gave an interface without `ListenPort` a new
+  random port on every call and cleared an FwMark or private key set from PostUp. They are now taken from the running
+  interface when the config leaves them out.
+- `create_interface` with `overwrite` silently dropped PostUp/PostDown lines when fewer were given than the config had;
+  it now compares lines (addresses one by one) and lists every line it would drop. `post_up` / `post_down` take arrays.
+- `create_interface` with `overwrite` started and enabled an interface that had been stopped and disabled; it now keeps
+  the previous state unless `start` / `enable` say otherwise.
+
 ## [1.1.0] - 2026-12-08
 
 ### Breaking changes
@@ -79,4 +94,5 @@ All notable changes to this project are documented here. The format follows
 
 - First version.
 
+[Unreleased]: https://github.com/ramanarupa/mcp-linux-ssh/compare/v1.1.0...HEAD
 [1.1.0]: https://github.com/ramanarupa/mcp-linux-ssh/releases/tag/v1.1.0
