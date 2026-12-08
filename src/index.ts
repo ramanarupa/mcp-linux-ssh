@@ -2,6 +2,7 @@
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { createRequire } from "module";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -106,11 +107,14 @@ const linuxClient = new LinuxClient(config);
 /** How much of a file the linux://file/ resource returns. */
 const RESOURCE_READ_LIMIT = 256 * 1024;
 
+// The version MCP clients see comes from package.json (build/index.js → ../package.json), so it cannot drift
+const { version: SERVER_VERSION } = createRequire(import.meta.url)("../package.json") as { version: string };
+
 // Create MCP server
 const server = new Server(
   {
     name: "linux-ssh-mcp-server",
-    version: "1.0.0",
+    version: SERVER_VERSION,
   },
   {
     capabilities: {
