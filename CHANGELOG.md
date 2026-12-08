@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.1] - 2026-12-08
 
 ### Fixed
 
@@ -94,5 +94,5 @@ All notable changes to this project are documented here. The format follows
 
 - First version.
 
-[Unreleased]: https://github.com/ramanarupa/mcp-linux-ssh/compare/v1.1.0...HEAD
+[1.1.1]: https://github.com/ramanarupa/mcp-linux-ssh/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/ramanarupa/mcp-linux-ssh/releases/tag/v1.1.0
