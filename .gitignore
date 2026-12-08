@@ -6,3 +6,6 @@ build/
 CLAUDE.md
 /.claude/
 /.idea/
+package-lock.json
+/.omc/
+/src/.omc/
