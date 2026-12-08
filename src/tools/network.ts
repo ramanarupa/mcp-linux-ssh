@@ -1,5 +1,16 @@
 import { LinuxClient } from "../linux-client.js";
 import { Tool } from "../types.js";
+import { shellQuote, validateIp, validateName, validateFwmark, validateRouteTable } from "../utils.js";
+
+/** Tables iptables-nft keeps in nftables; iptables-save already shows them. */
+const IPTABLES_NFT_TABLES = ["filter", "nat", "mangle", "raw", "security"];
+
+/** Run a read-only command as root; a missing tool or an error becomes a note instead of failing the whole call. */
+async function section(client: LinuxClient, command: string): Promise<string> {
+  const r = await client.executeCommandRaw(command, { sudo: true });
+  if (r.code === 0) return r.stdout;
+  return `(failed with code ${r.code}: ${(r.stderr || r.stdout).trim()})`;
+}
 
 export const networkTools: Tool[] = [
   {
@@ -34,7 +45,9 @@ export const networkTools: Tool[] = [
   },
   {
     name: "linux_network_show_routes",
-    description: "Show routing table",
+    description:
+      "Show routing: the policy rules (ip rule) and a routing table — main by default; table: 'all' or a policy-routing table " +
+      "such as 214. Use linux_network_route_get to see which route a given packet actually takes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -43,58 +56,142 @@ export const networkTools: Tool[] = [
           enum: ["4", "6", "all"],
           description: "Address family: 4 (IPv4), 6 (IPv6), all (default: all)",
         },
+        table: {
+          type: "string",
+          description: "Routing table: main (default), all, local, a number or a name from /etc/iproute2/rt_tables",
+        },
       },
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
-      const { family } = args;
-      let command: string;
-      if (family === "4") {
-        command = "ip -4 route show";
-      } else if (family === "6") {
-        command = "ip -6 route show";
-      } else {
-        command = "ip route show; echo '--- IPv6 ---'; ip -6 route show";
+      const family = args.family ?? "all";
+      if (!["4", "6", "all"].includes(String(family))) {
+        throw new Error(`Invalid family: ${JSON.stringify(family)}. Must be 4, 6 or all.`);
       }
-      const output = await client.executeCommand(command);
+      const table = args.table === undefined ? "main" : validateRouteTable(args.table);
+      const fams = family === "all" ? ["4", "6"] : [String(family)];
+
+      const parts: string[] = [];
+      const rules: string[] = [];
+      for (const f of fams) {
+        const label = f === "4" ? "IPv4" : "IPv6";
+        parts.push(`--- ${label} routes (table ${table}) ---\n` + (await client.executeCommand(`ip -${f} route show table ${shellQuote(table)}`)));
+        rules.push(`--- ${label} rules ---\n` + (await client.executeCommand(`ip -${f} rule show`)));
+      }
       return {
         success: true,
-        routes: output,
+        routes: parts.join("\n"),
+        rules: rules.join("\n"),
+      };
+    },
+  },
+  {
+    name: "linux_network_route_get",
+    description:
+      "Ask the kernel which route a packet takes (ip route get), policy rules included: e.g. destination 1.1.1.1 from 10.0.14.3 " +
+      "iif wg_host shows whether a WireGuard client's traffic leaves through the intended tunnel and table; mark tests fwmark-based rules.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        destination: {
+          type: "string",
+          description: "Destination address (e.g., '1.1.1.1')",
+        },
+        from: {
+          type: "string",
+          description: "Source address (needed together with iif to simulate forwarded traffic)",
+        },
+        iif: {
+          type: "string",
+          description: "Incoming interface, to simulate a packet arriving there (e.g., 'wg_host')",
+        },
+        oif: {
+          type: "string",
+          description: "Outgoing interface to force",
+        },
+        mark: {
+          type: "string",
+          description: "Firewall mark of the packet (e.g., '0x4')",
+        },
+      },
+      required: ["destination"],
+    },
+    handler: async (client: LinuxClient, args: Record<string, any>) => {
+      let command = `ip route get ${shellQuote(validateIp(args.destination, "destination"))}`;
+      if (args.from !== undefined) command += ` from ${shellQuote(validateIp(args.from, "from"))}`;
+      if (args.iif !== undefined) {
+        validateName(args.iif, "iif");
+        command += ` iif ${shellQuote(args.iif)}`;
+      }
+      if (args.oif !== undefined) {
+        validateName(args.oif, "oif");
+        command += ` oif ${shellQuote(args.oif)}`;
+      }
+      if (args.mark !== undefined) command += ` mark ${shellQuote(validateFwmark(args.mark))}`;
+
+      const output = await client.executeCommand(command, { sudo: true });
+      return {
+        success: true,
+        command,
+        route: output.trim(),
       };
     },
   },
   {
     name: "linux_network_firewall_rules",
-    description: "Show firewall rules (auto-detects nftables or iptables)",
+    description:
+      "Show the firewall as root: iptables-save -c (every table — filter, nat, mangle, raw — with packet counters) and, " +
+      "unless nft is 'none', the nftables tables that iptables does not manage (nft: 'all' lists the whole ruleset).",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        family: {
+          type: "string",
+          enum: ["4", "6", "all"],
+          description: "iptables family: 4, 6 or all (default: all)",
+        },
+        nft: {
+          type: "string",
+          enum: ["native", "all", "none"],
+          description: "nftables output: native (default — tables iptables-nft does not manage), all, or none",
+        },
+      },
     },
-    handler: async (client: LinuxClient) => {
-      // Try nftables first, fall back to iptables
-      let output: string;
-      let backend: string;
-      try {
-        output = await client.executeCommand("nft list ruleset 2>/dev/null");
-        backend = "nftables";
-      } catch {
-        try {
-          output = await client.executeCommand("iptables -L -n -v 2>/dev/null");
-          backend = "iptables";
-        } catch {
-          output = "No firewall backend found (neither nftables nor iptables)";
-          backend = "none";
-        }
+    handler: async (client: LinuxClient, args: Record<string, any>) => {
+      const family = args.family ?? "all";
+      const nft = args.nft ?? "native";
+      if (!["4", "6", "all"].includes(String(family))) {
+        throw new Error(`Invalid family: ${JSON.stringify(family)}. Must be 4, 6 or all.`);
       }
-      return {
-        success: true,
-        backend,
-        rules: output,
-      };
+      if (!["native", "all", "none"].includes(String(nft))) {
+        throw new Error(`Invalid nft: ${JSON.stringify(nft)}. Must be native, all or none.`);
+      }
+
+      const result: Record<string, unknown> = { success: true };
+      if (family !== "6") result.iptables = await section(client, "iptables-save -c");
+      if (family !== "4") result.ip6tables = await section(client, "ip6tables-save -c");
+      if (nft === "all") {
+        result.nftables = await section(client, "nft list ruleset");
+      } else if (nft === "native") {
+        const skip = ["ip", "ip6"]
+          .flatMap((fam) => IPTABLES_NFT_TABLES.map((t) => `"${fam} ${t}"`))
+          .join("|");
+        result.nftables = await section(
+          client,
+          [
+            "command -v nft >/dev/null || { echo 'nft not installed'; exit 0; }",
+            "nft list tables | while read -r _ fam name; do",
+            `  case "$fam $name" in ${skip}) continue ;; esac`,
+            '  nft list table "$fam" "$name"',
+            "done",
+          ].join("\n")
+        );
+      }
+      return result;
     },
   },
   {
     name: "linux_network_show_connections",
-    description: "Show listening ports and active connections",
+    description: "Show listening ports and active connections, with the owning processes (ss, as root)",
     inputSchema: {
       type: "object",
       properties: {
@@ -107,7 +204,7 @@ export const networkTools: Tool[] = [
     handler: async (client: LinuxClient, args: Record<string, any>) => {
       const listeningOnly = args.listening_only !== false;
       const command = listeningOnly ? "ss -tunlp" : "ss -tunp";
-      const output = await client.executeCommand(command);
+      const output = await client.executeCommand(command, { sudo: true });
       return {
         success: true,
         connections: output,

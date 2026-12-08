@@ -24,6 +24,7 @@ import { cronTools } from "./tools/cron.js";
 import { userTools } from "./tools/users.js";
 import { resources } from "./resources.js";
 import { prompts } from "./prompts.js";
+import { resolveSudoMode, maskSecrets } from "./utils.js";
 
 // Read private key from file if path is provided
 let privateKey = process.env.LINUX_SSH_PRIVATE_KEY;
@@ -55,14 +56,25 @@ if (rawPort) {
 }
 
 // Read configuration from environment variables
+const username = process.env.LINUX_SSH_USERNAME || "root";
+const sudoPassword = process.env.LINUX_SSH_SUDO_PASSWORD || process.env.LINUX_SSH_PASSWORD;
+let sudoMode: ReturnType<typeof resolveSudoMode>;
+try {
+  sudoMode = resolveSudoMode(process.env.LINUX_SSH_SUDO, username, sudoPassword);
+} catch (error) {
+  console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
 const config = {
   host: process.env.LINUX_SSH_HOST || "127.0.0.1",
   port,
-  username: process.env.LINUX_SSH_USERNAME || "root",
+  username,
   password: process.env.LINUX_SSH_PASSWORD,
   privateKey,
   passphrase: process.env.LINUX_SSH_PASSPHRASE,
   hostKeyFingerprint: process.env.LINUX_SSH_HOST_KEY_FINGERPRINT,
+  sudoMode,
+  sudoPassword: sudoMode === "password" ? sudoPassword : undefined,
 };
 
 // Host-key verification is fail-closed: without a pinned fingerprint we refuse to
@@ -90,6 +102,9 @@ if (!config.password && !config.privateKey) {
 
 // Initialize Linux SSH client
 const linuxClient = new LinuxClient(config);
+
+/** How much of a file the linux://file/ resource returns. */
+const RESOURCE_READ_LIMIT = 256 * 1024;
 
 // Create MCP server
 const server = new Server(
@@ -194,16 +209,21 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 
   // Check if it's a dynamic file resource (linux://file/path/to/file)
   if (resourceUri.startsWith("linux://file/")) {
-    const filePath = resourceUri.replace("linux://file", "");
+    const filePath = decodeURIComponent(resourceUri.replace("linux://file", ""));
 
     try {
-      const content = await linuxClient.readFile(filePath);
+      // Capped like linux_file_read, with secrets masked (the tool has reveal_secrets for that)
+      const { content, size, truncated } = await linuxClient.readFileLimited(filePath, { maxBytes: RESOURCE_READ_LIMIT });
+      const masked = maskSecrets(content, filePath);
+      const text = truncated
+        ? `${masked}${masked.endsWith("\n") ? "" : "\n"}[truncated: the first ${RESOURCE_READ_LIMIT} of ${size} bytes; linux_file_read with tail_lines or max_bytes reads more]\n`
+        : masked;
       return {
         contents: [
           {
             uri: resourceUri,
             mimeType: "text/plain",
-            text: content,
+            text,
           },
         ],
       };
@@ -279,18 +299,20 @@ process.on("SIGTERM", shutdown);
 
 // Start server
 async function main() {
-  // Connect to Linux server on startup
-  try {
-    await linuxClient.connect();
-    console.error(`Connected to Linux server ${config.host}`);
-  } catch (error) {
-    console.error("Failed to connect to Linux server:", error);
-    process.exit(1);
-  }
-
+  // Serve MCP first and connect over SSH in the background: a server that is
+  // down or rebooting right now must not take the tools away for the whole
+  // session. Every tool call connects (or reconnects) on its own.
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("Linux SSH MCP server running on stdio");
+  console.error(`Linux SSH MCP server running on stdio (sudo mode: ${config.sudoMode})`);
+
+  linuxClient
+    .connect()
+    .then(() => console.error(`Connected to Linux server ${config.host}:${config.port}`))
+    .catch((error) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`Initial SSH connection to ${config.host}:${config.port} failed (the next tool call retries): ${msg}`);
+    });
 }
 
 main().catch((error) => {

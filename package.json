@@ -1,6 +1,6 @@
 {
   "name": "linux-ssh-mcp-server",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCP Server for managing Linux servers via SSH",
   "main": "build/index.js",
   "type": "module",
@@ -23,13 +23,13 @@
   "author": "Rustam Gaifiev <rgaifiev@gmail.com>",
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "ssh2": "^1.17.0"
   },
   "devDependencies": {
-    "@types/node": "^26.1.0",
-    "@types/ssh2": "^1.15.5",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.9"
+    "@types/node": "^26.6.11",
+    "@types/ssh2": "^1.15.6",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }

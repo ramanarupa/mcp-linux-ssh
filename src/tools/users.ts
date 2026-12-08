@@ -32,7 +32,7 @@ export const userTools: Tool[] = [
   },
   {
     name: "linux_user_add",
-    description: "Create a new user account",
+    description: "Create a new user account (useradd, as root through sudo)",
     inputSchema: {
       type: "object",
       properties: {
@@ -82,7 +82,7 @@ export const userTools: Tool[] = [
       }
       command += ` ${shellQuote(username)}`;
 
-      const output = await client.executeCommand(command);
+      const output = await client.executeCommand(command, { sudo: true });
       return {
         success: true,
         message: `User ${username} created`,
@@ -92,7 +92,7 @@ export const userTools: Tool[] = [
   },
   {
     name: "linux_user_add_ssh_key",
-    description: "Add an SSH public key to a user's authorized_keys",
+    description: "Add an SSH public key to a user's authorized_keys (another user's keys are changed as root through sudo)",
     inputSchema: {
       type: "object",
       properties: {
@@ -129,22 +129,25 @@ export const userTools: Tool[] = [
       const authKeysPath = `${sshDir}/authorized_keys`;
       const authKeysQuoted = shellQuote(authKeysPath);
       const keyQuoted = shellQuote(public_key);
+      // Another user's home needs root; the SSH user's own does not
+      const opts = { sudo: Boolean(username) };
 
       // Create .ssh directory if needed
-      await client.executeCommand(`mkdir -p ${shellQuote(sshDir)} && chmod 700 ${shellQuote(sshDir)}`);
+      await client.executeCommand(`mkdir -p -- ${shellQuote(sshDir)} && chmod 700 -- ${shellQuote(sshDir)}`, opts);
 
       // Append key with printf (echo mangles backslashes under dash), skipping if the
       // exact line already exists so repeated calls don't duplicate the key.
       await client.executeCommand(
-        `touch ${authKeysQuoted} && { grep -qxF ${keyQuoted} ${authKeysQuoted} || printf '%s\\n' ${keyQuoted} >> ${authKeysQuoted}; }`
+        `touch -- ${authKeysQuoted} && { grep -qxF -- ${keyQuoted} ${authKeysQuoted} || printf '%s\\n' ${keyQuoted} >> ${authKeysQuoted}; }`,
+        opts
       );
 
       // Fix permissions
-      await client.executeCommand(`chmod 600 ${shellQuote(authKeysPath)}`);
+      await client.executeCommand(`chmod 600 -- ${shellQuote(authKeysPath)}`, opts);
 
       // Fix ownership if adding for another user
       if (username) {
-        await client.executeCommand(`chown -R ${shellQuote(username)}:${shellQuote(username)} ${shellQuote(sshDir)}`);
+        await client.executeCommand(`chown -R -- ${shellQuote(username)}:${shellQuote(username)} ${shellQuote(sshDir)}`, opts);
       }
 
       return {
@@ -198,9 +201,10 @@ export const userTools: Tool[] = [
       }
 
       const authKeysPath = `${homeDir}/.ssh/authorized_keys`;
+      const opts = { sudo: Boolean(username) };
 
       // Read current keys
-      const currentKeys = await client.readFile(authKeysPath);
+      const currentKeys = await client.readFile(authKeysPath, opts);
       const lines = currentKeys.split("\n");
       const filteredLines = lines.filter((line) => !line.includes(pattern));
       const removedCount = lines.length - filteredLines.length;
@@ -209,8 +213,8 @@ export const userTools: Tool[] = [
         return { success: false, message: `No keys matching pattern "${pattern}" found` };
       }
 
-      // Write back
-      await client.writeFile(authKeysPath, filteredLines.join("\n"));
+      // Write back (atomically; mode and owner of the old file are kept)
+      await client.writeFile(authKeysPath, filteredLines.join("\n"), opts);
 
       return {
         success: true,

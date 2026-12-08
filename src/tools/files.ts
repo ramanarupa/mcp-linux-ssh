@@ -1,34 +1,79 @@
 import { LinuxClient } from "../linux-client.js";
 import { Tool } from "../types.js";
-import { shellQuote, validateMode, uniqueHeredocDelimiter } from "../utils.js";
+import { shellQuote, validateMode, validateInt, maskSecrets, backupStamp } from "../utils.js";
+
+const DEFAULT_READ_LIMIT = 256 * 1024;
+const MAX_READ_LIMIT = 16 * 1024 * 1024;
+
+const SUDO_PROPERTY = {
+  type: "boolean",
+  description: "Run as root through sudo — needed for root-only paths such as /etc/wireguard, /root, or writing under /etc (default: false)",
+};
+
+function pathArg(value: unknown): string {
+  if (typeof value !== "string" || value === "") {
+    throw new Error("path must be a non-empty string");
+  }
+  return value;
+}
 
 export const fileTools: Tool[] = [
   {
     name: "linux_file_read",
-    description: "Read any file from the remote Linux filesystem",
+    description:
+      "Read a file from the remote Linux filesystem. Output is capped at max_bytes (default 256 KiB); the response reports the real " +
+      "size and whether it was truncated. Use tail_lines to read only the end of a log. Secrets are masked unless reveal_secrets is " +
+      "true: WireGuard PrivateKey/PresharedKey values, the key of an *obfuscator*.conf, and the whole of key files (*.key, *.psk, id_*, *_key).",
     inputSchema: {
       type: "object",
       properties: {
         path: {
           type: "string",
-          description: "Full path to the file (e.g., '/etc/hosts', '/root/script.sh')",
+          description: "Full path to the file (e.g., '/etc/hosts', '/var/log/syslog')",
+        },
+        max_bytes: {
+          type: "number",
+          description: `Return at most this many bytes (default ${DEFAULT_READ_LIMIT}, max ${MAX_READ_LIMIT})`,
+        },
+        tail_lines: {
+          type: "number",
+          description: "Return only the last N lines (still capped by max_bytes)",
+        },
+        sudo: SUDO_PROPERTY,
+        reveal_secrets: {
+          type: "boolean",
+          description: "Return keys unmasked (default: false)",
         },
       },
       required: ["path"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
-      const { path } = args;
-      const content = await client.readFile(path);
+      const path = pathArg(args.path);
+      const maxBytes = validateInt(args.max_bytes ?? DEFAULT_READ_LIMIT, "max_bytes", 1, MAX_READ_LIMIT);
+      const tailLines = args.tail_lines === undefined ? undefined : validateInt(args.tail_lines, "tail_lines", 1, 1_000_000);
+
+      const { content, size, truncated } = await client.readFileLimited(path, {
+        maxBytes,
+        tailLines,
+        sudo: args.sudo === true,
+      });
       return {
         success: true,
         path,
-        content,
+        content: args.reveal_secrets === true ? content : maskSecrets(content, path),
+        size,
+        truncated,
+        ...(truncated
+          ? { message: `Showing ${tailLines !== undefined ? `the last ${tailLines} lines` : `the first ${maxBytes} bytes`} of ${size} bytes; adjust max_bytes / tail_lines to see more` }
+          : {}),
       };
     },
   },
   {
     name: "linux_file_write",
-    description: "Write content to a file on the remote Linux filesystem",
+    description:
+      "Write content to a file, atomically: a temporary file next to it gets the old file's mode and owner (or `mode`) and replaces it " +
+      "with mv, so a dropped connection never leaves a half-written file, and a running binary can be replaced. Symlinks are followed.",
     inputSchema: {
       type: "object",
       properties: {
@@ -44,27 +89,25 @@ export const fileTools: Tool[] = [
           type: "string",
           description: "File permissions (optional, e.g., '755', '644')",
         },
+        sudo: SUDO_PROPERTY,
       },
       required: ["path", "content"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
-      const { path, content, mode } = args;
+      const path = pathArg(args.path);
+      const { content, mode } = args;
+      if (typeof content !== "string") throw new Error("content must be a string");
 
       // Validate mode before writing so an invalid mode doesn't leave a partially applied state
-      if (mode) {
-        validateMode(mode);
-      }
+      if (mode !== undefined) validateMode(mode);
 
-      await client.writeFile(path, content);
-
-      if (mode) {
-        await client.executeCommand(`chmod ${mode} ${shellQuote(path)}`);
-      }
+      const { bytes } = await client.writeFile(path, content, { sudo: args.sudo === true, mode });
 
       return {
         success: true,
         message: `File written successfully: ${path}`,
         path,
+        bytes,
       };
     },
   },
@@ -82,15 +125,15 @@ export const fileTools: Tool[] = [
           type: "string",
           description: "Content to append to the file",
         },
+        sudo: SUDO_PROPERTY,
       },
       required: ["path", "content"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
-      const { path, content } = args;
+      const path = pathArg(args.path);
+      if (typeof args.content !== "string") throw new Error("content must be a string");
 
-      const encoded = Buffer.from(content).toString("base64");
-      const delimiter = uniqueHeredocDelimiter(encoded);
-      await client.executeCommand(`base64 -d >> ${shellQuote(path)} << '${delimiter}'\n${encoded}\n${delimiter}`);
+      await client.appendFile(path, args.content, { sudo: args.sudo === true });
 
       return {
         success: true,
@@ -112,11 +155,12 @@ export const fileTools: Tool[] = [
           type: "boolean",
           description: "Must be set to true to confirm deletion",
         },
+        sudo: SUDO_PROPERTY,
       },
       required: ["path", "confirm"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
-      const { path, confirm } = args;
+      const { confirm } = args;
 
       if (!confirm) {
         return {
@@ -124,8 +168,9 @@ export const fileTools: Tool[] = [
           message: "Deletion not confirmed. Set confirm to true to proceed.",
         };
       }
+      const path = pathArg(args.path);
 
-      await client.executeCommand(`rm -f ${shellQuote(path)}`);
+      await client.executeCommand(`rm -f -- ${shellQuote(path)}`, { sudo: args.sudo === true });
       return {
         success: true,
         message: `File deleted: ${path}`,
@@ -146,16 +191,15 @@ export const fileTools: Tool[] = [
           type: "boolean",
           description: "Show detailed listing with permissions and sizes",
         },
+        sudo: SUDO_PROPERTY,
       },
       required: ["path"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
-      const { path, detailed } = args;
+      const path = pathArg(args.path);
 
-      const command = detailed
-        ? `ls -lah ${shellQuote(path)}`
-        : `ls -A ${shellQuote(path)}`;
-      const output = await client.executeCommand(command);
+      const command = args.detailed ? `ls -lah -- ${shellQuote(path)}` : `ls -A -- ${shellQuote(path)}`;
+      const output = await client.executeCommand(command, { sudo: args.sudo === true });
 
       return {
         success: true,
@@ -178,16 +222,15 @@ export const fileTools: Tool[] = [
           type: "boolean",
           description: "Create parent directories if they don't exist",
         },
+        sudo: SUDO_PROPERTY,
       },
       required: ["path"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
-      const { path, parents } = args;
+      const path = pathArg(args.path);
 
-      const command = parents
-        ? `mkdir -p ${shellQuote(path)}`
-        : `mkdir ${shellQuote(path)}`;
-      await client.executeCommand(command);
+      const command = args.parents ? `mkdir -p -- ${shellQuote(path)}` : `mkdir -- ${shellQuote(path)}`;
+      await client.executeCommand(command, { sudo: args.sudo === true });
 
       return {
         success: true,
@@ -197,7 +240,7 @@ export const fileTools: Tool[] = [
   },
   {
     name: "linux_file_search_content",
-    description: "Search for text content in files",
+    description: "Search for text content in files (fixed string, recursive). WireGuard keys in matches are masked unless reveal_secrets is true.",
     inputSchema: {
       type: "object",
       properties: {
@@ -213,46 +256,45 @@ export const fileTools: Tool[] = [
           type: "string",
           description: "File name pattern (optional, e.g., '*.conf')",
         },
+        sudo: SUDO_PROPERTY,
+        reveal_secrets: {
+          type: "boolean",
+          description: "Return keys unmasked (default: false)",
+        },
       },
       required: ["directory", "pattern"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
       const { directory, pattern, file_pattern } = args;
+      if (typeof directory !== "string" || !directory) throw new Error("directory must be a non-empty string");
+      if (typeof pattern !== "string" || !pattern) throw new Error("pattern must be a non-empty string");
 
-      try {
-        let command: string;
-        if (file_pattern) {
-          command = `find ${shellQuote(directory)} -name ${shellQuote(file_pattern)} -exec grep -H -F -- ${shellQuote(pattern)} {} \\;`;
-        } else {
-          command = `grep -r -F -- ${shellQuote(pattern)} ${shellQuote(directory)}`;
-        }
+      const command = file_pattern
+        ? `find ${shellQuote(directory)} -name ${shellQuote(String(file_pattern))} -type f -exec grep -H -F -- ${shellQuote(pattern)} {} +`
+        : `grep -r -F -- ${shellQuote(pattern)} ${shellQuote(directory)}`;
 
-        const output = await client.executeCommand(command);
+      const result = await client.executeCommandRaw(command, { sudo: args.sudo === true });
+      const matches = args.reveal_secrets === true ? result.stdout : maskSecrets(result.stdout);
 
-        // The find/-exec branch always exits 0, so normalize the empty result here
-        // to match the grep -r branch (which signals "no match" via exit code 1).
-        return {
-          success: true,
-          matches: output,
-          ...(output.trim() === "" ? { message: "No matches found" } : {}),
-        };
-      } catch (error) {
-        // grep returns exit code 1 when no matches found (exit code 2 = real error)
-        const errorMsg = error instanceof Error ? error.message : String(error);
-        if (/\bcode 1\b/.test(errorMsg)) {
-          return {
-            success: true,
-            matches: "",
-            message: "No matches found",
-          };
-        }
-        throw error;
+      // grep: 0 = matches, 1 = no match, 2 = error. find passes grep's failures on as a non-zero exit;
+      // with output present (or nothing on stderr) a non-zero exit only means "some files had no match".
+      if (result.code !== 0 && result.stdout.trim() === "" && result.stderr.trim() !== "") {
+        const hint =
+          args.sudo !== true && /Permission denied/i.test(result.stderr) ? "\n(some files are not readable by the SSH user — retry with sudo: true)" : "";
+        throw new Error(`Search failed (code ${result.code}): ${result.stderr.trim()}${hint}`);
       }
+      return {
+        success: true,
+        matches,
+        ...(result.stdout.trim() === "" ? { message: "No matches found" } : {}),
+        ...(result.stderr.trim() ? { warnings: result.stderr.trim() } : {}),
+      };
     },
   },
   {
     name: "linux_file_backup",
-    description: "Create a backup of a file or directory",
+    description:
+      "Copy a file or directory to a backup with cp -a (mode, owner and times preserved). Default destination: <path>.bak-YYYYMMDD-HHMMSS (UTC). Refuses to overwrite an existing destination.",
     inputSchema: {
       type: "object",
       properties: {
@@ -262,18 +304,21 @@ export const fileTools: Tool[] = [
         },
         backup_path: {
           type: "string",
-          description: "Backup destination (optional, defaults to path.backup with timestamp)",
+          description: "Backup destination (optional, defaults to <path>.bak-<UTC timestamp>)",
         },
+        sudo: SUDO_PROPERTY,
       },
       required: ["path"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
-      const { path, backup_path } = args;
+      const path = pathArg(args.path);
+      const destination = args.backup_path ? pathArg(args.backup_path) : `${path.replace(/\/+$/, "")}.bak-${backupStamp()}`;
 
-      const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const destination = backup_path || `${path}.backup-${timestamp}`;
-
-      await client.executeCommand(`cp -r ${shellQuote(path)} ${shellQuote(destination)}`);
+      const d = shellQuote(destination);
+      await client.executeCommand(
+        `if [ -e ${d} ]; then echo "backup destination already exists: "${d} >&2; exit 1; fi; cp -a -- ${shellQuote(path)} ${d}`,
+        { sudo: args.sudo === true }
+      );
 
       return {
         success: true,

@@ -1,8 +1,24 @@
 import { LinuxClient } from "../linux-client.js";
 import { Tool } from "../types.js";
-import { validateName, validateInt, shellQuote } from "../utils.js";
+import { validateName, validateInt, shellQuote, validateJournalTime } from "../utils.js";
 
-const VALID_SERVICE_ACTIONS = ["start", "stop", "restart", "reload", "enable", "disable", "status"] as const;
+/** Action → systemctl arguments. */
+const SERVICE_ACTIONS: Record<string, string> = {
+  start: "start",
+  stop: "stop",
+  restart: "restart",
+  reload: "reload",
+  enable: "enable",
+  disable: "disable",
+  "enable-now": "enable --now",
+  "disable-now": "disable --now",
+  status: "status --no-pager",
+  "is-active": "is-active",
+  "is-enabled": "is-enabled",
+  "daemon-reload": "daemon-reload",
+};
+/** Actions whose non-zero exit code describes a state, not a failure. */
+const QUERY_ACTIONS = new Set(["is-active", "is-enabled"]);
 const VALID_SERVICE_STATES = ["running", "failed", "inactive", "active"] as const;
 
 export const serviceTools: Tool[] = [
@@ -37,48 +53,59 @@ export const serviceTools: Tool[] = [
   },
   {
     name: "linux_service_control",
-    description: "Control a systemd service (start, stop, restart, enable, disable, status)",
+    description:
+      "Control a systemd unit (runs as root through sudo): start, stop, restart, reload, enable, disable, enable-now, disable-now, " +
+      "status, is-active, is-enabled, or daemon-reload (no unit needed — run it after editing unit files or drop-ins, e.g. an " +
+      "ssh.socket override). Units may be services, sockets or timers ('ssh.socket', 'wg-quick@wg0', 'foo.timer').",
     inputSchema: {
       type: "object",
       properties: {
         service: {
           type: "string",
-          description: "Service name (e.g., 'nginx', 'sshd', 'wg-quick@wg0')",
+          description: "Unit name (e.g., 'nginx', 'ssh.socket', 'wg-quick@wg0'); not needed for daemon-reload",
         },
         action: {
           type: "string",
-          enum: ["start", "stop", "restart", "reload", "enable", "disable", "status"],
+          enum: Object.keys(SERVICE_ACTIONS),
           description: "Action to perform",
         },
       },
-      required: ["service", "action"],
+      required: ["action"],
     },
     handler: async (client: LinuxClient, args: Record<string, any>) => {
       const { service, action } = args;
 
+      if (typeof action !== "string" || !Object.prototype.hasOwnProperty.call(SERVICE_ACTIONS, action)) {
+        throw new Error(`Invalid action: ${JSON.stringify(action)}. Must be one of: ${Object.keys(SERVICE_ACTIONS).join(", ")}`);
+      }
+
+      if (action === "daemon-reload") {
+        const output = await client.executeCommand("systemctl daemon-reload", { sudo: true });
+        return { success: true, message: "systemd configuration reloaded", output };
+      }
+
       validateName(service, "service name");
-      if (!VALID_SERVICE_ACTIONS.includes(action)) {
-        throw new Error(`Invalid action: ${JSON.stringify(action)}. Must be one of: ${VALID_SERVICE_ACTIONS.join(", ")}`);
-      }
+      const command = `systemctl ${SERVICE_ACTIONS[action]} ${shellQuote(service)}`;
 
-      if (action === "status") {
-        // systemctl status exit codes: 0=active, 1-3=inactive/failed (informational), 4=not found (error)
-        try {
-          const output = await client.executeCommand(`systemctl ${action} ${shellQuote(service)}`);
-          return { success: true, message: `Service ${service} status`, output };
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          const exitMatch = msg.match(/code (\d+)/);
-          if (exitMatch && parseInt(exitMatch[1]) <= 3) {
-            // Extract the output from the error detail (after "code N: ")
-            const detail = msg.replace(/^Command failed with code \d+:\s*/, "");
-            return { success: true, message: `Service ${service} status`, output: detail };
-          }
-          throw error;
+      if (action === "status" || QUERY_ACTIONS.has(action)) {
+        // status: 0 = active, 1–3 = inactive/failed (still a valid answer), 4 = no such unit.
+        // is-active / is-enabled: the state is printed; a non-zero code only says "not active/enabled".
+        const result = await client.executeCommandRaw(command, { sudo: action === "status" });
+        if (action === "status" && result.code > 3) {
+          throw new Error(`systemctl status ${service} failed (code ${result.code}): ${(result.stderr || result.stdout).trim()}`);
         }
+        if (action === "status") {
+          return { success: true, message: `Service ${service} status`, output: result.stdout || result.stderr, exit_code: result.code };
+        }
+        return {
+          success: true,
+          service,
+          state: (result.stdout.trim() || result.stderr.trim()),
+          exit_code: result.code,
+        };
       }
 
-      const output = await client.executeCommand(`systemctl ${action} ${shellQuote(service)}`);
+      const output = await client.executeCommand(command, { sudo: true });
       return {
         success: true,
         message: `Service ${service} ${action} executed`,
@@ -88,13 +115,13 @@ export const serviceTools: Tool[] = [
   },
   {
     name: "linux_service_show",
-    description: "Show the systemd unit file for a service",
+    description: "Show the systemd unit file of a unit, with its drop-ins (systemctl cat)",
     inputSchema: {
       type: "object",
       properties: {
         service: {
           type: "string",
-          description: "Service name",
+          description: "Unit name",
         },
       },
       required: ["service"],
@@ -112,17 +139,27 @@ export const serviceTools: Tool[] = [
   },
   {
     name: "linux_service_logs",
-    description: "Show recent logs for a systemd service",
+    description:
+      "Show recent journal entries of a systemd unit (read as root, so all entries are visible). Timestamps are ISO 8601 with the " +
+      "server's UTC offset — compare carefully with devices in other time zones.",
     inputSchema: {
       type: "object",
       properties: {
         service: {
           type: "string",
-          description: "Service name",
+          description: "Unit name",
         },
         lines: {
           type: "number",
-          description: "Number of log lines to show (default: 50)",
+          description: "Number of log lines to show (default: 50, max 10000)",
+        },
+        since: {
+          type: "string",
+          description: "Only entries since this time (journalctl --since), e.g. '2026-12-08 10:00', '-1h', 'today'",
+        },
+        until: {
+          type: "string",
+          description: "Only entries until this time (journalctl --until)",
         },
       },
       required: ["service"],
@@ -131,7 +168,10 @@ export const serviceTools: Tool[] = [
       const { service } = args;
       const lines = validateInt(args.lines ?? 50, "lines", 1, 10000);
       validateName(service, "service name");
-      const output = await client.executeCommand(`journalctl -u ${shellQuote(service)} -n ${lines} --no-pager`);
+      let command = `journalctl -u ${shellQuote(service)} -n ${lines} --no-pager -o short-iso`;
+      if (args.since !== undefined) command += ` --since=${shellQuote(validateJournalTime(args.since, "since"))}`;
+      if (args.until !== undefined) command += ` --until=${shellQuote(validateJournalTime(args.until, "until"))}`;
+      const output = await client.executeCommand(command, { sudo: true });
       return {
         success: true,
         service,
